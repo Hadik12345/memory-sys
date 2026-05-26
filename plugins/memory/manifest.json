@@ -1,0 +1,39 @@
+{
+  "name": "memory",
+  "version": "0.1.0",
+  "description": "Local-first bio-inspired memory management subsystem",
+  "entrypoint": "plugins.memory.memory_manager:MemoryManager",
+  "local_first": true,
+  "offline_core": true,
+  "hooks": [
+    "startup",
+    "shutdown",
+    "on_message",
+    "on_event",
+    "on_session_start",
+    "on_session_end"
+  ],
+  "tools": [
+    "write_memory",
+    "read_memory",
+    "search_memory",
+    "update_memory",
+    "delete_memory",
+    "summarize_memory",
+    "consolidate_memory",
+    "decay_memory",
+    "pin_memory",
+    "unpin_memory",
+    "export_memory",
+    "import_memory",
+    "list_recent_memory",
+    "get_entity_profile",
+    "get_preference_profile",
+    "get_statistics"
+  ],
+  "dependencies": {
+    "required": ["sqlite3", "numpy"],
+    "optional": ["faiss-cpu", "ollama"]
+  }
+}
+

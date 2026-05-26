@@ -1,0 +1,10 @@
+# Runtime dependencies
+numpy>=1.24
+groq>=0.13.0
+
+# Test/development dependencies
+pytest>=8.0
+pytest-asyncio>=0.23
+
+# Optional vector backend. Uncomment if you want FAISS instead of the built-in NumPy vector store.
+# faiss-cpu>=1.7.4
