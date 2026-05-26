@@ -36,7 +36,8 @@ CREATE TABLE IF NOT EXISTS memories (
   provenance_json TEXT NOT NULL DEFAULT '[]',
   safety_flags_json TEXT NOT NULL DEFAULT '[]',
   deleted_at TEXT,
-  archived INTEGER NOT NULL DEFAULT 0
+  archived INTEGER NOT NULL DEFAULT 0,
+  normalized_content_hash TEXT DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_memories_type ON memories(memory_type);
@@ -44,6 +45,7 @@ CREATE INDEX IF NOT EXISTS idx_memories_user ON memories(user_id);
 CREATE INDEX IF NOT EXISTS idx_memories_session ON memories(session_id);
 CREATE INDEX IF NOT EXISTS idx_memories_thread ON memories(thread_id);
 CREATE INDEX IF NOT EXISTS idx_memories_created ON memories(created_at);
+CREATE INDEX IF NOT EXISTS idx_memories_hash ON memories(normalized_content_hash);
 CREATE INDEX IF NOT EXISTS idx_memories_accessed ON memories(last_accessed);
 CREATE INDEX IF NOT EXISTS idx_memories_deleted ON memories(deleted_at);
 

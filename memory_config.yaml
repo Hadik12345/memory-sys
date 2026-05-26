@@ -1,0 +1,99 @@
+# memory_config.yaml — Human-editable runtime configuration
+# Loaded at startup if present in the working directory.
+# All values here override the built-in defaults in config.py.
+#
+# Latency targets:
+#   exact_cache_hit:       < 5 ms
+#   working_memory_lookup: < 10 ms
+#   full_hot_path:         < 80 ms
+#   memory_write_enqueue:  < 5 ms
+
+# -------------------------------------------------------------------------
+# Embedding
+# -------------------------------------------------------------------------
+embedding:
+  provider: ollama                     # "ollama" or "hash" (fallback)
+  ollama_endpoint: http://localhost:11434
+  model: nomic-embed-text
+  timeout_seconds: 20.0
+  retries: 2
+  batch_size: 16
+  cache_size: 10000                    # LRU cache for embedding vectors
+  fallback_dimension: 384             # used when Ollama is unavailable
+
+# -------------------------------------------------------------------------
+# Retrieval
+# -------------------------------------------------------------------------
+retrieval:
+  top_k: 12
+  similarity_weight: 0.46
+  recency_weight: 0.14
+  importance_weight: 0.16
+  frequency_weight: 0.08
+  confidence_weight: 0.10
+  contextual_weight: 0.06
+  semantic_cache_threshold: 0.92      # cosine similarity for semantic cache hit
+
+# -------------------------------------------------------------------------
+# Session compression
+#
+# Hysteresis: compress when token_estimate > token_threshold_high,
+# stop compressing until token_estimate < token_threshold_low.
+# -------------------------------------------------------------------------
+compression:
+  token_threshold_high: 1600          # compress when session tokens exceed this
+  token_threshold_low: 900            # hysteresis floor (don't recompress until below)
+  turn_threshold_high: 10             # compress when turn count exceeds this
+  turn_threshold_low: 4               # hysteresis floor for turn count
+  idle_seconds: 180.0                 # compress after this many seconds of idle time
+  importance_threshold: 0.75          # compress if any turn's importance >= this
+  topic_shift_threshold: 0.45         # compress if topic cosine distance >= this
+
+  max_summary_chars: 600              # output: rolling summary paragraph limit
+  max_bullets: 8                      # output: max bullet points
+  max_unresolved: 6                   # output: max unresolved items
+  max_actions: 6                      # output: max action items
+
+  llm_confidence_floor: 0.55          # use LLM only if tier1+2 confidence < this
+
+# -------------------------------------------------------------------------
+# Prompt budget
+# (all values in estimated tokens, using char/4 heuristic)
+# -------------------------------------------------------------------------
+prompt_budget:
+  max_total_tokens: 1800              # absolute ceiling for injected context
+  summary_token_budget: 150           # rolling session paragraph
+  bullets_token_budget: 200           # bullet context list
+  memories_token_budget: 800          # retrieved long-term memories
+  entities_token_budget: 150          # entity snapshot
+  unresolved_token_budget: 100        # open questions / unresolved items
+  reserve_tokens: 400                 # headroom for system prompt + user message
+
+# -------------------------------------------------------------------------
+# Background job system
+# -------------------------------------------------------------------------
+background:
+  embedding_workers: 1
+  consolidation_interval_seconds: 300.0
+  decay_interval_seconds: 900.0
+  cache_cleanup_interval_seconds: 600.0
+  backup_interval_seconds: 3600.0
+  enable_workers: true                # set false to disable all background workers
+
+# -------------------------------------------------------------------------
+# Agent system
+# -------------------------------------------------------------------------
+agents:
+  max_workers: 4
+  task_queue_size: 128
+  worker_timeout_seconds: 30.0
+  blackboard_ttl_seconds: 3600
+
+# -------------------------------------------------------------------------
+# Retention & decay
+# -------------------------------------------------------------------------
+retention:
+  default_half_life_days: 45.0
+  protected_half_life_days: 3650.0
+  min_retention_score: 0.05
+  prune_below_score: 0.02

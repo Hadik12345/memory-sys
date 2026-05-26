@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
 
-from .models import MemoryItem, MemoryType, utc_now
+from .models import MemoryItem, MemoryType, SessionRecord, TaskRecord, TaskStatus, TurnRecord, utc_now
 
 JSON_FIELDS = {
     "entities": "entities_json",
@@ -18,6 +18,7 @@ JSON_FIELDS = {
     "tool_context": "tool_context_json",
     "provenance": "provenance_json",
     "safety_flags": "safety_flags_json",
+    "structured_data": "structured_data_json",
 }
 
 
@@ -38,6 +39,27 @@ class SQLiteMemoryStore:
                 self._connection.executescript(migration.read_text(encoding="utf-8"))
         else:
             self._connection.executescript(INLINE_SCHEMA)
+            
+        # Task 3: Dynamically add columns for crash resilience and migrations
+        try:
+            self._connection.execute("SELECT normalized_content_hash FROM memories LIMIT 1")
+        except sqlite3.OperationalError:
+            try:
+                self._connection.execute("ALTER TABLE memories ADD COLUMN normalized_content_hash TEXT DEFAULT ''")
+                self._connection.execute("CREATE INDEX IF NOT EXISTS idx_memories_hash ON memories(normalized_content_hash)")
+            except Exception:
+                pass
+                
+        try:
+            self._connection.execute("SELECT identity_key FROM memories LIMIT 1")
+        except sqlite3.OperationalError:
+            try:
+                self._connection.execute("ALTER TABLE memories ADD COLUMN identity_key TEXT")
+                self._connection.execute("ALTER TABLE memories ADD COLUMN structured_data_json TEXT NOT NULL DEFAULT '{}'")
+                self._connection.execute("CREATE INDEX IF NOT EXISTS idx_memories_identity ON memories(identity_key)")
+            except Exception:
+                pass
+                
         self._connection.commit()
 
     @contextmanager
@@ -155,6 +177,17 @@ class SQLiteMemoryStore:
         ).fetchall()
         return [self._deserialize_item(row) for row in rows]
 
+    def find_by_identity_key(self, identity_key: str, user_id: str) -> MemoryItem | None:
+        row = self._connection.execute(
+            """
+            SELECT * FROM memories
+            WHERE deleted_at IS NULL AND user_id=? AND identity_key=?
+            ORDER BY confidence_score DESC LIMIT 1
+            """,
+            (user_id, identity_key),
+        ).fetchone()
+        return self._deserialize_item(row) if row else None
+
     def touch_memory(self, memory_id: str, retrieval_payload: dict[str, Any] | None = None) -> None:
         item = self.get_memory(memory_id)
         if not item:
@@ -223,6 +256,132 @@ class SQLiteMemoryStore:
     def compact(self) -> None:
         self._connection.execute("VACUUM")
 
+    # ------------------------------------------------------------------
+    # SessionRecord CRUD
+    # ------------------------------------------------------------------
+
+    def upsert_session(self, session: SessionRecord) -> SessionRecord:
+        session.updated_at = utc_now()
+        record = session.to_record()
+        fields = list(record)
+        placeholders = ", ".join("?" for _ in fields)
+        updates = ", ".join(f"{f}=excluded.{f}" for f in fields if f != "session_id")
+        sql = f"""
+            INSERT INTO sessions ({', '.join(fields)}) VALUES ({placeholders})
+            ON CONFLICT(session_id) DO UPDATE SET {updates}
+        """
+        with self.transaction() as conn:
+            conn.execute(sql, [record[f] for f in fields])
+        return session
+
+    def get_session(self, session_id: str) -> SessionRecord | None:
+        row = self._connection.execute(
+            "SELECT * FROM sessions WHERE session_id=?", (session_id,)
+        ).fetchone()
+        return SessionRecord.from_record(dict(row)) if row else None
+
+    def list_sessions(self, user_id: str, limit: int = 50) -> list[SessionRecord]:
+        rows = self._connection.execute(
+            "SELECT * FROM sessions WHERE user_id=? ORDER BY updated_at DESC LIMIT ?",
+            (user_id, limit),
+        ).fetchall()
+        return [SessionRecord.from_record(dict(row)) for row in rows]
+
+    def get_or_create_session(self, session_id: str, user_id: str = "default") -> SessionRecord:
+        existing = self.get_session(session_id)
+        if existing:
+            return existing
+        session = SessionRecord(session_id=session_id, user_id=user_id)
+        return self.upsert_session(session)
+
+    # ------------------------------------------------------------------
+    # TurnRecord CRUD
+    # ------------------------------------------------------------------
+
+    def append_turn(self, turn: TurnRecord) -> TurnRecord:
+        """Insert a turn. Uses WAL mode so this is safe on the hot path."""
+        record = turn.to_record()
+        fields = list(record)
+        placeholders = ", ".join("?" for _ in fields)
+        sql = f"""
+            INSERT OR IGNORE INTO turns ({', '.join(fields)}) VALUES ({placeholders})
+        """
+        with self.transaction() as conn:
+            conn.execute(sql, [record[f] for f in fields])
+        return turn
+
+    def get_turns_since(self, session_id: str, from_turn_index: int) -> list[TurnRecord]:
+        rows = self._connection.execute(
+            "SELECT * FROM turns WHERE session_id=? AND turn_index>=? ORDER BY turn_index ASC",
+            (session_id, from_turn_index),
+        ).fetchall()
+        return [TurnRecord.from_record(dict(row)) for row in rows]
+
+    def count_tokens_since(self, session_id: str, from_turn_index: int) -> int:
+        row = self._connection.execute(
+            "SELECT COALESCE(SUM(token_count), 0) as total FROM turns WHERE session_id=? AND turn_index>=?",
+            (session_id, from_turn_index),
+        ).fetchone()
+        return int(row["total"] if row else 0)
+
+    def get_turn_count(self, session_id: str) -> int:
+        row = self._connection.execute(
+            "SELECT COUNT(*) as cnt FROM turns WHERE session_id=?", (session_id,)
+        ).fetchone()
+        return int(row["cnt"] if row else 0)
+
+    def mark_turns_embedded(self, turn_ids: list[str]) -> None:
+        if not turn_ids:
+            return
+        placeholders = ", ".join("?" for _ in turn_ids)
+        with self.transaction() as conn:
+            conn.execute(
+                f"UPDATE turns SET embedding_status='done' WHERE turn_id IN ({placeholders})",
+                turn_ids,
+            )
+
+    # ------------------------------------------------------------------
+    # TaskRecord CRUD
+    # ------------------------------------------------------------------
+
+    def upsert_task(self, task: TaskRecord) -> TaskRecord:
+        task.updated_at = utc_now()
+        record = task.to_record()
+        fields = list(record)
+        placeholders = ", ".join("?" for _ in fields)
+        updates = ", ".join(f"{f}=excluded.{f}" for f in fields if f != "task_id")
+        sql = f"""
+            INSERT INTO tasks ({', '.join(fields)}) VALUES ({placeholders})
+            ON CONFLICT(task_id) DO UPDATE SET {updates}
+        """
+        with self.transaction() as conn:
+            conn.execute(sql, [record[f] for f in fields])
+        return task
+
+    def get_task(self, task_id: str) -> TaskRecord | None:
+        row = self._connection.execute(
+            "SELECT * FROM tasks WHERE task_id=?", (task_id,)
+        ).fetchone()
+        return TaskRecord.from_record(dict(row)) if row else None
+
+    def claim_pending_tasks(self, agent_type: str, limit: int = 4) -> list[TaskRecord]:
+        """Atomically claim pending tasks for a given agent type."""
+        rows = self._connection.execute(
+            "SELECT * FROM tasks WHERE agent_type=? AND status='pending' ORDER BY priority ASC, created_at ASC LIMIT ?",
+            (agent_type, limit),
+        ).fetchall()
+        tasks = [TaskRecord.from_record(dict(row)) for row in rows]
+        if tasks:
+            ids = [t.task_id for t in tasks]
+            placeholders = ", ".join("?" for _ in ids)
+            now = utc_now().isoformat()
+            with self.transaction() as conn:
+                conn.execute(
+                    f"UPDATE tasks SET status='running', updated_at=? WHERE task_id IN ({placeholders})",
+                    [now, *ids],
+                )
+        return tasks
+
     def _serialize_item(self, item: MemoryItem) -> dict[str, Any]:
         raw = item.to_record()
         record: dict[str, Any] = {}
@@ -287,11 +446,16 @@ CREATE TABLE IF NOT EXISTS memories (
   provenance_json TEXT NOT NULL DEFAULT '[]',
   safety_flags_json TEXT NOT NULL DEFAULT '[]',
   deleted_at TEXT,
-  archived INTEGER NOT NULL DEFAULT 0
+  archived INTEGER NOT NULL DEFAULT 0,
+  normalized_content_hash TEXT DEFAULT '',
+  identity_key TEXT,
+  structured_data_json TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_memories_type ON memories(memory_type);
 CREATE INDEX IF NOT EXISTS idx_memories_user ON memories(user_id);
 CREATE INDEX IF NOT EXISTS idx_memories_created ON memories(created_at);
+CREATE INDEX IF NOT EXISTS idx_memories_hash ON memories(normalized_content_hash);
+CREATE INDEX IF NOT EXISTS idx_memories_identity ON memories(identity_key);
 CREATE TABLE IF NOT EXISTS memory_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   memory_id TEXT NOT NULL,
@@ -325,4 +489,65 @@ CREATE TABLE IF NOT EXISTS metrics (
   value REAL NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS sessions (
+  session_id             TEXT PRIMARY KEY,
+  user_id                TEXT NOT NULL DEFAULT 'default',
+  created_at             TEXT NOT NULL,
+  updated_at             TEXT NOT NULL,
+  rolling_summary        TEXT NOT NULL DEFAULT '',
+  bullet_context_json    TEXT NOT NULL DEFAULT '[]',
+  unresolved_items_json  TEXT NOT NULL DEFAULT '[]',
+  action_items_json      TEXT NOT NULL DEFAULT '[]',
+  current_topic          TEXT,
+  compression_version    INTEGER NOT NULL DEFAULT 0,
+  checkpoint_hash        TEXT NOT NULL DEFAULT '',
+  last_compressed_turn   INTEGER NOT NULL DEFAULT 0,
+  token_estimate         INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user    ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at);
+CREATE TABLE IF NOT EXISTS turns (
+  turn_id          TEXT PRIMARY KEY,
+  session_id       TEXT NOT NULL REFERENCES sessions(session_id),
+  speaker          TEXT NOT NULL,
+  text             TEXT NOT NULL,
+  normalized_text  TEXT NOT NULL DEFAULT '',
+  token_count      INTEGER NOT NULL DEFAULT 0,
+  embedding_status TEXT NOT NULL DEFAULT 'pending',
+  importance_score REAL NOT NULL DEFAULT 0.5,
+  turn_index       INTEGER NOT NULL DEFAULT 0,
+  timestamp        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_turns_session      ON turns(session_id);
+CREATE INDEX IF NOT EXISTS idx_turns_session_idx  ON turns(session_id, turn_index);
+CREATE INDEX IF NOT EXISTS idx_turns_embed_status ON turns(embedding_status);
+CREATE TABLE IF NOT EXISTS tasks (
+  task_id     TEXT PRIMARY KEY,
+  agent_type  TEXT NOT NULL,
+  status      TEXT NOT NULL DEFAULT 'pending',
+  input_json  TEXT NOT NULL DEFAULT '{}',
+  output_json TEXT,
+  priority    INTEGER NOT NULL DEFAULT 2,
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL,
+  error       TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_status   ON tasks(status);
+CREATE INDEX IF NOT EXISTS idx_tasks_priority ON tasks(priority, created_at);
+CREATE TABLE IF NOT EXISTS background_jobs (
+  job_id        TEXT PRIMARY KEY,
+  job_type      TEXT NOT NULL,
+  status        TEXT NOT NULL DEFAULT 'pending',
+  payload_json  TEXT NOT NULL DEFAULT '{}',
+  priority      INTEGER NOT NULL DEFAULT 2,
+  retry_count   INTEGER NOT NULL DEFAULT 0,
+  max_retries   INTEGER NOT NULL DEFAULT 2,
+  created_at    TEXT NOT NULL,
+  started_at    TEXT,
+  completed_at  TEXT,
+  error         TEXT,
+  checkpoint    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_bgjobs_status  ON background_jobs(status, priority, created_at);
+CREATE INDEX IF NOT EXISTS idx_bgjobs_type    ON background_jobs(job_type, status);
 """

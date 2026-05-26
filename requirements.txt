@@ -1,6 +1,12 @@
 # Runtime dependencies
 numpy>=1.24
 groq>=0.13.0
+pydantic>=2.0
+spacy>=3.7
+sentence-transformers>=2.7
+rapidfuzz>=3.6
+ollama>=0.2
+scikit-learn>=1.4
 
 # Test/development dependencies
 pytest>=8.0

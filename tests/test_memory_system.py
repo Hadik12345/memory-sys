@@ -7,7 +7,7 @@ import pytest
 from plugins.memory.config import BackgroundConfig, EmbeddingConfig, MemoryConfig, RetentionConfig
 from plugins.memory.embedding_engine import HashEmbeddingProvider
 from plugins.memory.memory_manager import MemoryManager
-from plugins.memory.models import MemoryType, utc_now
+from plugins.memory.models import MemoryType, SessionRecord, TurnRecord, utc_now
 from plugins.memory.vector_store import NumpyVectorStore
 
 
@@ -148,3 +148,100 @@ def test_vector_store_skips_mixed_dimensions(tmp_path):
     results = store.search([1.0, 0.0, 0.0, 0.0])
 
     assert results == [("new-ollama-vector", 1.0)]
+
+
+# ---------------------------------------------------------------------------
+# NEW TESTS: Session records, turn records, agent routing, hot path
+# ---------------------------------------------------------------------------
+
+def test_session_record_created_on_session_start(tmp_path):
+    manager = make_manager(tmp_path)
+    session = manager.on_session_start("session-alpha", "u1")
+
+    assert isinstance(session, SessionRecord)
+    assert session.session_id == "session-alpha"
+    assert session.user_id == "u1"
+
+    retrieved = manager.store.get_session("session-alpha")
+    assert retrieved is not None
+    assert retrieved.session_id == "session-alpha"
+
+
+def test_turn_record_appended_with_token_count(tmp_path):
+    manager = make_manager(tmp_path)
+    manager.on_session_start("session-turns", "u1")
+
+    turn = TurnRecord(
+        session_id="session-turns",
+        speaker="user",
+        text="Hello, this is a test message to check token counting.",
+        turn_index=0,
+    )
+    manager.store.append_turn(turn)
+
+    assert turn.token_count > 0
+    assert turn.token_count == max(1, len(turn.text) // 4)
+
+    turns = manager.store.get_turns_since("session-turns", -1)
+    assert len(turns) == 1
+    assert turns[0].text == turn.text
+
+
+@pytest.mark.asyncio
+async def test_session_record_gets_compression_output(tmp_path):
+    manager = make_manager(tmp_path)
+    manager.store.get_or_create_session("session-comp", "u1")
+
+    for i, text in enumerate([
+        "I prefer Python for all tasks. We decided to use FastAPI.",
+        "Remember to always write tests. I need to finish the docs by Friday.",
+    ]):
+        turn = TurnRecord(session_id="session-comp", speaker="user", text=text, turn_index=i)
+        manager.store.append_turn(turn)
+
+    result = await manager.session_compression.compress("session-comp")
+    assert result is not None
+
+    session = manager.store.get_session("session-comp")
+    assert session.compression_version == 1
+    assert len(session.checkpoint_hash) > 0
+    assert session.rolling_summary != ""
+
+
+@pytest.mark.asyncio
+async def test_agent_task_routing_routes_to_correct_worker(tmp_path):
+    manager = make_manager(tmp_path)
+    from plugins.memory.models import AgentType, TaskStatus
+
+    task_id = await manager.agent_router.delegate_task(
+        "maintenance", {"action": "status"}, priority=2
+    )
+    task = manager.store.get_task(task_id)
+    assert task is not None
+    assert task.agent_type == AgentType.MAINTENANCE
+    assert task.status in (TaskStatus.PENDING, TaskStatus.RUNNING)
+
+    task_id2 = await manager.agent_router.delegate_task(
+        "memory", {"action": "read", "user_id": "u1"}, priority=1
+    )
+    task2 = manager.store.get_task(task_id2)
+    assert task2 is not None
+    assert task2.agent_type == AgentType.MEMORY
+
+
+@pytest.mark.asyncio
+async def test_process_user_message_returns_hot_path_result(tmp_path):
+    manager = make_manager(tmp_path)
+    manager.on_session_start("session-hot", "u1")
+
+    await manager.write_memory("Python is Hardy's preferred language.", user_id="u1")
+
+    result = await manager.process_user_message(
+        "What language does Hardy prefer?", "session-hot", "u1"
+    )
+
+    from plugins.memory.models import HotPathResult
+    assert isinstance(result, HotPathResult)
+    assert result.latency_ms > 0
+    assert result.tokens_budget > 0
+    assert isinstance(result.sources_used, list)

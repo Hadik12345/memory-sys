@@ -9,6 +9,12 @@ description = "Local-first bio-inspired memory subsystem for AI applications."
 requires-python = ">=3.10"
 dependencies = [
   "numpy>=1.24",
+  "pydantic>=2.0",
+  "spacy>=3.7",
+  "sentence-transformers>=2.7",
+  "rapidfuzz>=3.6",
+  "ollama>=0.2",
+  "scikit-learn>=1.4",
 ]
 
 [project.optional-dependencies]
@@ -18,4 +24,3 @@ dev = ["pytest>=8.0", "pytest-asyncio>=0.23"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
-
