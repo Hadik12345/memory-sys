@@ -1,0 +1,102 @@
+{
+  "strong_patterns": [
+    {
+      "memory_type": "identity",
+      "name": "name",
+      "pattern": "\\bmy name is\\s+([a-z.'-]*(?:\\s+[a-z.'-]*){0,4})\\b",
+      "keywords": ["name"]
+    },
+    {
+      "memory_type": "identity",
+      "name": "name_go_by",
+      "pattern": "\\b(?:i go by|people call me|people know me as|they call me|everyone calls me)\\s+([a-z.'-]+(?:\\s+[a-z.'-]+){0,2})(?=\\s+(?:and|but|or|also)|\\s*[.!?,]|$)",
+      "keywords": ["name"]
+    },
+    {
+      "memory_type": "identity",
+      "name": "name_iam",
+      "pattern": "\\b(?:i'm|i am)\\s+(?!(?:a|an)\\s+(?:bit|little|very|quite|sort|kind|really|pretty|already)\\s)(?!(?:a|an)\\s+(?:anxious|sad|happy|worried|tired|nervous|excited|bored|fine|okay|afraid|scared|confused|upset)\\b)(?!(?:feeling|going|doing|trying|working|looking|not|still|also|currently)\\s)([a-z.'-]+(?:\\s+[a-z.'-]+){0,2})(?=\\s+(?:and|but|or|also)|\\s*[.!?,]|$)",
+      "keywords": ["name"]
+    },
+    {
+      "memory_type": "identity",
+      "name": "family_relation",
+      "pattern": "\\bmy\\s+(?:father|mother|dad|mom|brother|sister|son|daughter|husband|wife|grandfather|grandmother|uncle|aunt|cousin|nephew|niece|parent|parents)\\s+(?:is|is named|is called|goes by|name is)\\s+([a-z.'-]+(?:\\s+[a-z.'-]+){0,3})\\b",
+      "keywords": ["family", "identity"]
+    },
+    {
+      "memory_type": "identity",
+      "name": "class",
+      "pattern": "\\bi am in\\s+(?:class|grade)\\s+\\d{1,2}\\b",
+      "keywords": ["school"]
+    },
+    {
+      "memory_type": "identity",
+      "name": "occupation",
+      "pattern": "\\bi (?:work|study|live)\\s+(?:at|in|for)\\s+[\\w\\s.'-]{2,80}\\b",
+      "keywords": ["identity"]
+    },
+    {
+      "memory_type": "identity",
+      "name": "occupation_self",
+      "pattern": "\\bi am\\s+(?:a|an)\\s+(?!(?:bit|little|very|quite|sort|kind)\\b)([a-z][a-z0-9_.-]{1,29})\\b",
+      "keywords": ["identity"]
+    },
+    {
+      "memory_type": "preference",
+      "name": "favorite",
+      "pattern": "\\bmy favorite\\s+[\\w\\s-]{1,40}\\s+is\\s+[\\w\\s.'+-]{1,80}\\b",
+      "keywords": ["favorite"]
+    },
+    {
+      "memory_type": "preference",
+      "name": "prefer",
+      "pattern": "\\bi\\s+(?:always\\s+)?(?:prefer|like|love|hate|dislike)\\b",
+      "keywords": ["preference"]
+    },
+    {
+      "memory_type": "goal",
+      "name": "have_exam",
+      "pattern": "\\bi\\s+have\\s+(?:an?\\s+)?(?:exam|test|quiz|assignment|homework|project|interview|meeting|deadline|submission|presentation|viva|midterm|final)\\b",
+      "keywords": ["goal", "deadline"]
+    },
+    {
+      "memory_type": "goal",
+      "name": "deadline_to",
+      "pattern": "\\bi\\s+(?:need|have)\\s+to\\s+[\\w\\s.'-]{2,120}\\b",
+      "keywords": ["goal"]
+    },
+    {
+      "memory_type": "goal",
+      "name": "submit",
+      "pattern": "\\b(?:submit|finish|complete|send)\\s+[\\w\\s.'-]{2,100}\\s+(?:today|tomorrow|by|before)\\b",
+      "keywords": ["deadline"]
+    },
+    {
+      "memory_type": "procedural",
+      "name": "workflow",
+      "pattern": "\\b(?:always use|workflow|process|steps?|procedure|when i ask)\\b",
+      "keywords": ["procedure"]
+    }
+  ],
+  "weak_patterns": [
+    {
+      "memory_type": "preference",
+      "name": "style",
+      "pattern": "\\b(short answers|concise|detailed|bullet points)\\b",
+      "keywords": ["style"]
+    },
+    {
+      "memory_type": "goal",
+      "name": "planning",
+      "pattern": "\\b(goal|plan|todo|assignment|deadline|due|anxious about|preparing for|studying for)\\b",
+      "keywords": ["goal"]
+    },
+    {
+      "memory_type": "temporary",
+      "name": "session",
+      "pattern": "\\bfor now|right now|temporarily|this session\\b",
+      "keywords": ["temporary"]
+    }
+  ]
+}

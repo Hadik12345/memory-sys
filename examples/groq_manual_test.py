@@ -382,6 +382,7 @@ async def chat_turn(
     session_id: str,
     user_id: str,
     use_llm: bool,
+    history: Any | None = None,
 ) -> tuple[str, TurnTimings]:
     timings = TurnTimings()
     t_total = now_ms()
@@ -412,14 +413,21 @@ async def chat_turn(
         else:
             messages = [
                 {"role": "system", "content": SYSTEM_PROMPT},
-                {
-                    "role": "user",
-                    "content": (
-                        f"Memory context:\n{hot.context_text or '(no relevant memories found)'}"
-                        f"\n\nUser: {text}"
-                    ),
-                },
             ]
+            
+            # Chat History (sliding window)
+            if history:
+                messages.extend(list(history))
+                
+            # Current User Prompt + Active Memory
+            messages.append({
+                "role": "user",
+                "content": (
+                    f"Memory context:\n{hot.context_text or '(no relevant memories found)'}"
+                    f"\n\nUser: {text}"
+                ),
+            })
+            
             try:
                 reply = await groq.chat(messages)
                 # Cache the reply for future exact-cache hits on the same message
@@ -428,24 +436,29 @@ async def chat_turn(
                 reply = f"[groq-error] {exc}"
         timings.groq_ms = now_ms() - t_groq
 
-    # ── Async memory write (non-blocking — enqueued) ─────────────────────────
-    t_write = now_ms()
-    await manager.write_memory(
-        text,
-        user_id=user_id,
-        session_id=session_id,
-        source="user",
-        tags=["chat", "user-message"],
-    )
-    await manager.write_memory(
-        reply,
-        memory_type=MemoryType.EPISODIC,
-        user_id=user_id,
-        session_id=session_id,
-        source="assistant",
-        tags=["chat", "assistant-reply"],
-    )
-    timings.write_ms = now_ms() - t_write
+        # Update history
+        if history is not None:
+            history.append({"role": "user", "content": text})
+            history.append({"role": "assistant", "content": reply})
+
+        # ── Async memory write (non-blocking — enqueued) ─────────────────────────
+        t_write = now_ms()
+        await manager.write_memory(
+            text,
+            user_id=user_id,
+            session_id=session_id,
+            source="user",
+        )
+        await manager.write_memory(
+            reply,
+            memory_type=MemoryType.EPISODIC,
+            user_id=user_id,
+            session_id=session_id,
+            source="assistant",
+            tags=["chat", "assistant-reply"],
+        )
+        timings.write_ms = now_ms() - t_write
+
     timings.total_ms = now_ms() - t_total
 
     return reply, timings
@@ -456,7 +469,11 @@ async def chat_turn(
 # ---------------------------------------------------------------------------
 
 def _hr(char: str = "─", width: int = 66) -> None:
-    print(char * width)
+    try:
+        print(char * width)
+    except UnicodeEncodeError:
+        fallback = "-" if char == "─" else "="
+        print(fallback * width)
 
 
 def _print_hot_result(hot: HotPathResult) -> None:
@@ -567,12 +584,15 @@ async def run_benchmark(args: argparse.Namespace) -> None:
     print(f"\n  Running {len(BENCHMARK_PROMPTS)} benchmark prompts "
           f"({'Groq ' + args.chat_model if not args.no_llm else 'offline'})...\n")
 
+    from collections import deque
+    chat_history = deque(maxlen=5)
+
     rows: list[TurnTimings] = []
     try:
         for i, prompt in enumerate(BENCHMARK_PROMPTS, 1):
             print(f"  [{i}/{len(BENCHMARK_PROMPTS)}] {prompt[:60]}")
             reply, timings = await chat_turn(
-                manager, groq, prompt, session_id, user_id, not args.no_llm
+                manager, groq, prompt, session_id, user_id, not args.no_llm, history=chat_history
             )
             print(f"  Reply  : {reply[:120]}")
             print(f"  Timing : {timings}")
@@ -632,6 +652,9 @@ async def run_interactive(args: argparse.Namespace) -> None:
     print("  Commands: /stats /recent /hot /session /compress /consolidate")
     print("           /decay /delegate /clear /quit")
     _hr("═")
+
+    from collections import deque
+    chat_history = deque(maxlen=5)
 
     last_hot: HotPathResult | None = None
 
@@ -731,7 +754,7 @@ async def run_interactive(args: argparse.Namespace) -> None:
             # ── Normal chat turn ──────────────────────────────────────────
             try:
                 reply, timings = await chat_turn(
-                    manager, groq, raw, session_id, user_id, not args.no_llm
+                    manager, groq, raw, session_id, user_id, not args.no_llm, history=chat_history
                 )
                 last_hot = timings.hot_path_result
             except Exception as exc:

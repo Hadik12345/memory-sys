@@ -24,77 +24,63 @@ REMEMBER_MARKERS = {"always", "never", "important", "remember", "prefer", "favor
 
 
 class RuleEngine:
-    """Fast deterministic rules that run before any model-based reasoning."""
+    """Fast deterministic rules loaded dynamically from config/rules.json."""
 
     def __init__(self) -> None:
-        self._strong_patterns: list[tuple[str, str, re.Pattern[str], list[str]]] = [
-            (
-                "identity",
-                "name",
-                re.compile(r"\bmy name is\s+([A-Z][A-Za-z.'-]*(?:\s+[A-Z][A-Za-z.'-]*){0,4})\b", re.I),
-                ["name"],
-            ),
-            (
-                "identity",
-                "name_alt",
-                re.compile(r"\b(?:i'm|i am|people call me|people know me as|i go by|they call me)\s+([A-Z][A-Za-z.'-]*(?:\s+[A-Z][A-Za-z.'-]*){0,4})\b", re.I),
-                ["name"],
-            ),
-            (
-                "identity",
-                "class",
-                re.compile(r"\bi am in\s+(?:class|grade)\s+\d{1,2}\b", re.I),
-                ["school"],
-            ),
-            (
-                "identity",
-                "occupation",
-                re.compile(r"\bi (?:work|study|live)\s+(?:at|in|for)\s+[\w\s.'-]{2,80}\b", re.I),
-                ["identity"],
-            ),
-            (
-                "identity",
-                "occupation_self",
-                re.compile(r"\bi am\s+(?:a|an)\s+([A-Za-z0-9_.-]{2,30})\b", re.I),
-                ["identity"],
-            ),
-            (
-                "preference",
-                "favorite",
-                re.compile(r"\bmy favorite\s+[\w\s-]{1,40}\s+is\s+[\w\s.'+-]{1,80}\b", re.I),
-                ["favorite"],
-            ),
-            (
-                "preference",
-                "prefer",
-                re.compile(r"\bi\s+(?:always\s+)?(?:prefer|like|love|hate|dislike)\b", re.I),
-                ["preference"],
-            ),
-            (
-                "goal",
-                "deadline",
-                re.compile(r"\bi\s+(?:need|have)\s+to\s+[\w\s.'-]{2,120}\b", re.I),
-                ["goal"],
-            ),
-            (
-                "goal",
-                "submit",
-                re.compile(r"\b(?:submit|finish|complete|send)\s+[\w\s.'-]{2,100}\s+(?:today|tomorrow|by|before)\b", re.I),
-                ["deadline"],
-            ),
-            (
-                "procedural",
-                "workflow",
-                re.compile(r"\b(?:always use|workflow|process|steps?|procedure|when i ask)\b", re.I),
-                ["procedure"],
-            ),
+        self._strong_patterns: list[tuple[str, str, re.Pattern[str], list[str]]] = []
+        self._weak_patterns: list[tuple[str, str, re.Pattern[str], list[str]]] = []
+        self._load_rules()
+
+    def _load_rules(self) -> None:
+        import json
+        from pathlib import Path
+        
+        rules_path = Path(__file__).resolve().parents[2] / "config" / "rules.json"
+        if not rules_path.exists():
+            rules_path = Path("config/rules.json")
+            
+        if rules_path.exists():
+            try:
+                with open(rules_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    
+                for rule in data.get("strong_patterns", []):
+                    self._strong_patterns.append(
+                        (rule["memory_type"], rule["name"], re.compile(rule["pattern"], re.I), rule["keywords"])
+                    )
+                    
+                for rule in data.get("weak_patterns", []):
+                    self._weak_patterns.append(
+                        (rule["memory_type"], rule["name"], re.compile(rule["pattern"], re.I), rule["keywords"])
+                    )
+                return
+            except Exception as e:
+                print(f"Warning: Failed to load rules.json: {e}")
+
+        # Fallback if json fails
+        self._strong_patterns = [
+            # Safe name capture: 'i go by / people call me / ...' stops at conjunctions
+            ("identity", "name_go_by", re.compile(
+                r"\b(?:i go by|people call me|people know me as|they call me|everyone calls me)\s+"
+                r"([a-z.'-]+(?:\s+[a-z.'-]+){0,2})"
+                r"(?=\s+(?:and|but|or|also)|\s*[.!?,]|$)", re.I), ["name"]),
+            # Safe 'i am / i'm' name capture: excludes emotion adjectives and progressive verbs
+            ("identity", "name_iam", re.compile(
+                r"\b(?:i'm|i am)\s+"
+                r"(?!(?:a|an)\s+(?:bit|little|very|quite|sort|kind|really|pretty|already)\s)"
+                r"(?!(?:a|an)\s+(?:anxious|sad|happy|worried|tired|nervous|excited|bored|fine|okay|afraid|scared|confused|upset)\b)"
+                r"(?!(?:feeling|going|doing|trying|working|looking|not|still|also|currently)\s)"
+                r"([a-z.'-]+(?:\s+[a-z.'-]+){0,2})"
+                r"(?=\s+(?:and|but|or|also)|\s*[.!?,]|$)", re.I), ["name"]),
+            # Family relation identity
+            ("identity", "family_relation", re.compile(
+                r"\bmy\s+(?:father|mother|dad|mom|brother|sister|son|daughter|husband|wife|grandfather|grandmother|uncle|aunt|cousin|parent|parents)\s+"
+                r"(?:is|is named|is called|goes by|name is)\s+([a-z.'-]+(?:\s+[a-z.'-]+){0,3})\b", re.I), ["family", "identity"]),
+            # Goal: I have an exam/test/deadline
+            ("goal", "have_exam", re.compile(
+                r"\bi\s+have\s+(?:an?\s+)?(?:exam|test|quiz|assignment|homework|project|interview|meeting|deadline|submission|presentation|viva|midterm|final)\b", re.I), ["goal", "deadline"]),
         ]
-        self._weak_patterns: list[tuple[str, str, re.Pattern[str], list[str]]] = [
-            ("preference", "style", re.compile(r"\b(short answers|concise|detailed|bullet points)\b", re.I), ["style"]),
-            ("goal", "planning", re.compile(r"\b(goal|plan|todo|assignment|deadline|due)\b", re.I), ["goal"]),
-            ("identity", "self", re.compile(r"\bi am\s+(?:a|an)?\s*[\w\s.'-]{2,80}\b", re.I), ["identity"]),
-            ("temporary", "session", re.compile(r"\bfor now|right now|temporarily|this session\b", re.I), ["temporary"]),
-        ]
+        self._weak_patterns = []
 
     def classify(self, text: str) -> RuleResult:
         normalized = " ".join(text.lower().strip().split())

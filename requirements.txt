@@ -7,6 +7,8 @@ sentence-transformers>=2.7
 rapidfuzz>=3.6
 ollama>=0.2
 scikit-learn>=1.4
+gliner>=0.2.10
+onnxruntime>=1.18.0
 
 # Test/development dependencies
 pytest>=8.0

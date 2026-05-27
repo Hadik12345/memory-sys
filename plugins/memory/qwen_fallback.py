@@ -70,8 +70,24 @@ class QwenFallback:
         self.endpoint = endpoint.rstrip("/")
         self.timeout_seconds = timeout_seconds
 
+        # Load prompt template from config/gliner_config.json if available
+        from pathlib import Path
+        config_path = Path(__file__).resolve().parents[2] / "config" / "gliner_config.json"
+        if not config_path.exists():
+            config_path = Path("config/gliner_config.json")
+            
+        self.prompt_template = PROMPT_TEMPLATE
+        if config_path.exists():
+            try:
+                with open(config_path, "r", encoding="utf-8") as f:
+                    config_data = json.load(f)
+                self.prompt_template = config_data.get("qwen_prompt_template", self.prompt_template)
+                logger.info("Loaded Qwen fallback prompt template from %s", config_path)
+            except Exception as e:
+                logger.warning("Failed to load prompt template from gliner_config.json: %s", e)
+
     def classify(self, message: str) -> dict[str, Any]:
-        prompt = PROMPT_TEMPLATE.format(message=message.replace('"', '\\"'))
+        prompt = self.prompt_template.format(message=message.replace('"', '\\"'))
         for attempt in range(2):
             try:
                 raw = self._generate(prompt)

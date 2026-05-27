@@ -341,26 +341,73 @@ class MemoryManager:
             )
 
         pipeline_candidate = None
+        if metadata and "memory_pipeline" in metadata:
+            pipeline_data = metadata["memory_pipeline"]
+            if isinstance(pipeline_data, dict):
+                pipeline_candidate = MemoryCandidate(
+                    content=content,
+                    memory_type=pipeline_data.get("memory_type", "episodic"),
+                    importance=pipeline_data.get("importance", 0.5),
+                    confidence=pipeline_data.get("confidence", 0.8),
+                    keywords=pipeline_data.get("keywords", []),
+                    entities=pipeline_data.get("entities", []),
+                    should_store=pipeline_data.get("should_store", True),
+                    source=pipeline_data.get("source", "local"),
+                    embedding=pipeline_data.get("embedding"),
+                    duplicate_of=pipeline_data.get("duplicate_of"),
+                    identity_key=pipeline_data.get("identity_key"),
+                    structured_data=pipeline_data.get("structured_data", {}),
+                )
+
         if self._should_use_pipeline(memory_type, source_type, metadata) and not (tags or entities or protected or pin):
-            pipeline_candidate = self.memory_pipeline.process(content, user_id=user_id)
+            candidates = self.memory_pipeline.process(content, user_id=user_id)
+            if not isinstance(candidates, list):
+                candidates = [candidates]
+                
             self.store.increment_metric("memory_pipeline_messages")
-            if pipeline_candidate.source == "qwen":
-                self.store.increment_metric("memory_pipeline_qwen_calls")
-            if pipeline_candidate.memory_type == "ignore" or not pipeline_candidate.should_store:
-                self.store.increment_metric("memory_pipeline_ignored")
-                return self._transient_ignored_memory(
-                    content,
-                    pipeline_candidate,
+            
+            last_item = None
+            for cand in candidates:
+                if cand.source == "qwen":
+                    self.store.increment_metric("memory_pipeline_qwen_calls")
+                    
+                if cand.memory_type == "ignore" or not cand.should_store:
+                    self.store.increment_metric("memory_pipeline_ignored")
+                    last_item = self._transient_ignored_memory(
+                        content,
+                        cand,
+                        source=source,
+                        source_type=str(source_type),
+                        user_id=user_id,
+                        session_id=session_id,
+                        thread_id=thread_id,
+                        metadata=metadata,
+                    )
+                    continue
+                
+                # Recursively call write_memory with bypass_memory_pipeline=True
+                meta = dict(metadata or {})
+                meta["bypass_memory_pipeline"] = True
+                meta["memory_pipeline"] = self._candidate_metadata(cand)
+                
+                item = await self.write_memory(
+                    content=cand.content,
+                    memory_type=cand.memory_type,
                     source=source,
-                    source_type=str(source_type),
+                    source_type=source_type,
                     user_id=user_id,
                     session_id=session_id,
                     thread_id=thread_id,
-                    metadata=metadata,
+                    tags=cand.keywords,
+                    entities=cand.entities,
+                    metadata=meta,
+                    protected=protected,
+                    pin=pin,
                 )
-            content = pipeline_candidate.content
-            memory_type = pipeline_candidate.memory_type
-            metadata["memory_pipeline"] = self._candidate_metadata(pipeline_candidate)
+                last_item = item
+                
+            if last_item is not None:
+                return last_item
 
         # Summary Guard Check
         is_summary = False
@@ -752,6 +799,9 @@ class MemoryManager:
             "duplicate_of": candidate.duplicate_of,
             "embedding_model": "all-MiniLM-L6-v2",
             "embedding": candidate.embedding,
+            "should_store": getattr(candidate, "should_store", True),
+            "identity_key": getattr(candidate, "identity_key", None),
+            "structured_data": getattr(candidate, "structured_data", {}),
         }
 
     def _transient_ignored_memory(

@@ -36,7 +36,16 @@ class SQLiteMemoryStore:
     def initialize(self) -> None:
         if self.migrations_dir and self.migrations_dir.exists():
             for migration in sorted(self.migrations_dir.glob("*.sql")):
-                self._connection.executescript(migration.read_text(encoding="utf-8"))
+                content = migration.read_text(encoding="utf-8")
+                # Split statements by semicolon
+                statements = [s.strip() for s in content.split(";") if s.strip()]
+                for stmt in statements:
+                    try:
+                        self._connection.execute(stmt)
+                    except sqlite3.OperationalError as e:
+                        if "duplicate column name" in str(e).lower():
+                            continue
+                        raise
         else:
             self._connection.executescript(INLINE_SCHEMA)
             

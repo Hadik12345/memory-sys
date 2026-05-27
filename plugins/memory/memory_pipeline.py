@@ -9,9 +9,8 @@ from typing import Iterable, Protocol
 
 from .confidence_engine import ConfidenceEngine
 from .dedup_engine import DedupEngine, MiniLMEmbeddingService, normalize_for_hash
-from .entity_extractor import SpacyEntityExtractor
+from .nlp_engine import FastMemoryEngine
 from .importance_engine import ImportanceEngine
-from .memory_classifier import MemoryClassifier
 from .qwen_fallback import QwenFallback
 from .schemas import MemoryCandidate, PipelineMetricsSnapshot
 from .config import MEMORY_FLAGS
@@ -94,10 +93,10 @@ class MemoryPipeline:
         store: ExistingMemoryStore | None = None,
         qwen_fallback: QwenFallback | None = None,
         embedding_service: MiniLMEmbeddingService | None = None,
+        nlp_engine: FastMemoryEngine | None = None,
     ) -> None:
         self.store = store
-        self.classifier = MemoryClassifier()
-        self.entity_extractor = SpacyEntityExtractor()
+        self.nlp_engine = nlp_engine or FastMemoryEngine()
         self.importance_engine = ImportanceEngine()
         self.confidence_engine = ConfidenceEngine()
         self.quality_engine = QualityEngine()
@@ -105,6 +104,8 @@ class MemoryPipeline:
         self.dedup_engine = DedupEngine(self.embedding_service)
         self.qwen_fallback = qwen_fallback or QwenFallback()
         self.metrics = PipelineMetrics()
+        self.classifier = None
+        self.entity_extractor = None
 
     def process(
         self,
@@ -112,10 +113,8 @@ class MemoryPipeline:
         *,
         user_id: str = "default",
         existing_items: Iterable | None = None,
-    ) -> MemoryCandidate:
+    ) -> list[MemoryCandidate]:
         started = time.monotonic()
-        qwen_called = False
-        duplicate = False
         
         # 1. Normalize Input
         normalized = " ".join(text.lower().strip().split())
@@ -148,55 +147,105 @@ class MemoryPipeline:
             if MEMORY_FLAGS.get("debug_pipeline", False):
                 from .memory_debug import trace_memory_pipeline
                 trace_memory_pipeline(text, normalized=normalized, ignored=True, memory_type="ignore", confidence=0.95, quality=0.0, duplicate=False, action="DROP")
-            return candidate
+            return [candidate]
 
-        # 3. Entity & Identity Key Extraction
-        entity_result = self.entity_extractor.extract(text)
-        identity_key = entity_result.identity_key
-        structured_data = entity_result.structured_data
+        # 3. Call GLiNER NLP Engine
+        import os
+        system = os.getenv("MEMORY_EXTRACTION_SYSTEM", "gliner").strip().lower()
+        use_gliner_env = os.getenv("USE_GLINER", "").strip().lower()
 
-        # 4. Classification
-        rule_result = self.classifier.rules.classify(text)
-        classification = self.classifier.classify(text, rule_result)
-        memory_type = classification.memory_type
+        entities = []
+        if system != "legacy" and use_gliner_env not in ("false", "0", "no", "off"):
+            try:
+                entities = self.nlp_engine.process(text)
+            except Exception as e:
+                logger.error("nlp_engine predict failed: %s", e)
+                entities = []
+            
+        # Error Handling: If gliner fails, default to episodic storage mode or legacy fallback
+        if not entities:
+            if self.classifier is None:
+                from .memory_classifier import MemoryClassifier
+                self.classifier = MemoryClassifier()
+            if self.entity_extractor is None:
+                from .entity_extractor import SpacyEntityExtractor
+                self.entity_extractor = SpacyEntityExtractor()
+                
+            rule_result = self.classifier.rules.classify(text)
+            classification = self.classifier.classify(text)
+            entity_result = self.entity_extractor.extract(text)
+            
+            memory_type = classification.memory_type
+            if rule_result.confidence >= 0.95:
+                memory_type = rule_result.memory_type
+            elif classification.confidence < self.CONFIDENCE_THRESHOLD:
+                if rule_result.confidence > 0:
+                    memory_type = rule_result.memory_type
+                    
+            confidence = max(classification.confidence, rule_result.confidence)
+            
+            # If the legacy classifier found no strong rules and wants to IGNORE this,
+            # we default to safe "episodic" candidate as requested by the modernized design.
+            if memory_type == "ignore" and rule_result.confidence < 0.90:
+                candidate = MemoryCandidate(
+                    content=text,
+                    memory_type="episodic",
+                    importance=0.45,
+                    confidence=0.50,
+                    should_store=True,
+                    source="local",
+                )
+                latency_ms = (time.monotonic() - started) * 1000
+                self.metrics.record(
+                    memory_type="episodic",
+                    latency_ms=latency_ms,
+                    rule_hit=False,
+                    qwen_called=False,
+                    duplicate=False,
+                )
+                return [candidate]
+            
+            # Quality Gate Bypass (Task 1: rule_result.confidence >= 0.90)
+            bypass_quality = (rule_result.confidence >= 0.90)
+            
+            # 6. Quality Gate
+            quality = 1.0
+            if not bypass_quality and memory_type != "ignore":
+                quality = self.quality_engine.evaluate(
+                    confidence=confidence,
+                    importance=confidence * 0.4 + 0.3,
+                    text=text,
+                    memory_type=memory_type,
+                )
+                if quality < 0.45:
+                    if self.store:
+                        self.store.increment_metric("quality_rejections")
+                    latency_ms = (time.monotonic() - started) * 1000
+                    self.metrics.record(
+                        memory_type="ignore",
+                        latency_ms=latency_ms,
+                        rule_hit=rule_result.confidence > 0,
+                        qwen_called=False,
+                        duplicate=False,
+                    )
+                    candidate = MemoryCandidate(
+                        content=normalized,
+                        memory_type="ignore",
+                        importance=0.0,
+                        confidence=confidence,
+                        should_store=False,
+                        source="local",
+                    )
+                    return [candidate]
 
-        # Override memory type to identity if identity_key is extracted
-        if identity_key:
-            memory_type = "identity"
-
-        # 5. Confidence Engine Scoring
-        existing = list(existing_items) if existing_items is not None else self._load_existing(user_id)
-        content = self._candidate_content(text, entity_result.structured_facts)
-        
-        # Check duplicate similarity for consistency
-        embedding = self.embedding_service.embed(content)
-        dedup_result = self.dedup_engine.find_duplicate(
-            content, existing, embedding=embedding, memory_type=memory_type
-        )
-        semantic_consistency = self._semantic_consistency(memory_type, dedup_result.similarity if dedup_result else 0.0)
-        
-        confidence = self.confidence_engine.score(
-            rule_confidence=rule_result.confidence,
-            entity_confidence=entity_result.confidence,
-            classifier_confidence=classification.confidence,
-            semantic_consistency=semantic_consistency,
-            text=text,
-            has_structured_facts=bool(entity_result.structured_facts),
-            is_stable=(memory_type not in {"temporary", "working"}),
-        )
-
-        # 6. Quality Gate
-        quality = 0.50
-        if MEMORY_FLAGS.get("quality_gate", True) and rule_result.confidence < 0.90:
-            quality = self.quality_engine.evaluate(
-                confidence=confidence,
-                importance=classification.confidence * 0.4 + 0.3,
-                text=text,
-                memory_type=memory_type,
-            )
-            if quality < 0.45:
+            # 7. Validation Checks
+            valid = True
+            if MEMORY_FLAGS.get("fragment_reject", True):
+                valid = validate_memory(text)
+                
+            if not valid:
                 if self.store:
-                    self.store.increment_metric("quality_rejections")
+                    self.store.increment_metric("fragment_rejections")
                 latency_ms = (time.monotonic() - started) * 1000
                 self.metrics.record(
                     memory_type="ignore",
@@ -213,122 +262,229 @@ class MemoryPipeline:
                     should_store=False,
                     source="local",
                 )
-                if MEMORY_FLAGS.get("debug_pipeline", False):
-                    from .memory_debug import trace_memory_pipeline
-                    trace_memory_pipeline(text, normalized=normalized, ignored=False, memory_type=memory_type, confidence=confidence, quality=quality, duplicate=False, action="DROP_QUALITY")
-                return candidate
+                return [candidate]
 
-        # 7. Validation Checks
-        valid = True
-        if MEMORY_FLAGS.get("fragment_reject", True):
-            valid = validate_memory(text)
+            # Parse entities and structure
+            identity_key = entity_result.identity_key
+            structured_data = entity_result.structured_data
             
-        if not valid:
-            if self.store:
-                self.store.increment_metric("fragment_rejections")
+            # Check duplicate / Identity merge
+            duplicate_of = None
+            duplicate = False
+            
+            existing = list(existing_items) if existing_items is not None else self._load_existing(user_id)
+            
+            if memory_type == "identity" and identity_key and MEMORY_FLAGS.get("identity_merge", True):
+                if self.store and hasattr(self.store, "find_by_identity_key"):
+                    existing_identity = self.store.find_by_identity_key(identity_key, user_id)
+                    if existing_identity:
+                        merged_data = merge_identity(existing_identity.structured_data, structured_data)
+                        content_str = json.dumps(merged_data, sort_keys=True)
+                        structured_data = merged_data
+                        duplicate_of = existing_identity.id
+                        duplicate = True
+                        if self.store:
+                            self.store.increment_metric("identity_merges")
+            
+            content_str = text if not duplicate else content_str
+            
+            if not duplicate and memory_type != "ignore":
+                embedding = self.embedding_service.embed(content_str)
+                dedup_result = self.dedup_engine.find_duplicate(
+                    content_str, existing, embedding=embedding, memory_type=memory_type
+                )
+                if dedup_result and dedup_result.duplicate_of:
+                    duplicate_of = dedup_result.duplicate_of
+                    duplicate = True
+            else:
+                embedding = self.embedding_service.embed(content_str)
+
+            importance = self.importance_engine.score(
+                text,
+                memory_type,
+                entity_count=len(entity_result.entities),
+                repeated_mentions=1 if duplicate else 0,
+            )
+
+            should_store = self._should_store(memory_type, importance, confidence, rule_result.confidence)
+
+            # Qwen escalation
+            qwen_called = False
+            if confidence < self.CONFIDENCE_THRESHOLD and self._should_escalate(memory_type, text, rule_result.confidence):
+                qwen_called = True
+                try:
+                    fallback = self.qwen_fallback.classify(text)
+                    memory_type = fallback["memory_type"]
+                    importance = max(importance, float(fallback["importance"]))
+                    should_store = bool(fallback["should_store"]) and memory_type != "ignore"
+                    confidence = max(confidence, 0.76 if should_store else 0.72)
+                except Exception:
+                    pass
+
+            candidate = MemoryCandidate(
+                content=content_str if should_store else normalized,
+                memory_type=memory_type,
+                importance=importance,
+                confidence=confidence,
+                entities=[ent.get("text", "") if isinstance(ent, dict) else str(ent) for ent in entity_result.entities],
+                keywords=classification.keywords,
+                should_store=should_store,
+                source="qwen" if qwen_called else "local",
+                embedding=embedding,
+                duplicate_of=duplicate_of,
+                identity_key=identity_key,
+                structured_data=structured_data,
+            )
+
             latency_ms = (time.monotonic() - started) * 1000
             self.metrics.record(
-                memory_type="ignore",
+                memory_type=candidate.memory_type,
                 latency_ms=latency_ms,
                 rule_hit=rule_result.confidence > 0,
+                qwen_called=qwen_called,
+                duplicate=duplicate,
+            )
+            return [candidate]
+
+        # 4. Map entities to memory types and group them
+        mapped_entities: dict[str, list[dict[str, Any]]] = {}
+        for ent in entities:
+            label = ent["label"]
+            
+            if label in {"user_name", "user_occupation", "user_school"}:
+                mtype = "identity"
+            elif label in {"preference_topic", "preference_value"}:
+                mtype = "preference"
+            elif label in {"goal_task", "goal_deadline"}:
+                mtype = "goal"
+            elif label in {"procedure_step"}:
+                mtype = "procedural"
+            else:
+                mtype = "episodic"
+                
+            if mtype not in mapped_entities:
+                mapped_entities[mtype] = []
+            mapped_entities[mtype].append(ent)
+
+        if not mapped_entities:
+            candidate = MemoryCandidate(
+                content=text,
+                memory_type="episodic",
+                importance=0.45,
+                confidence=0.50,
+                should_store=True,
+                source="local",
+            )
+            latency_ms = (time.monotonic() - started) * 1000
+            self.metrics.record(
+                memory_type="episodic",
+                latency_ms=latency_ms,
+                rule_hit=False,
                 qwen_called=False,
                 duplicate=False,
             )
-            candidate = MemoryCandidate(
-                content=normalized,
-                memory_type="ignore",
-                importance=0.0,
-                confidence=confidence,
-                should_store=False,
-                source="local",
-            )
-            if MEMORY_FLAGS.get("debug_pipeline", False):
-                from .memory_debug import trace_memory_pipeline
-                trace_memory_pipeline(text, normalized=normalized, ignored=False, memory_type=memory_type, confidence=confidence, quality=quality, duplicate=False, action="DROP_FRAGMENT")
-            return candidate
+            return [candidate]
 
-        # 8. Identity Merge Resolution
-        duplicate_of = None
-        if memory_type == "identity" and identity_key and MEMORY_FLAGS.get("identity_merge", True):
-            if self.store and hasattr(self.store, "find_by_identity_key"):
-                existing_identity = self.store.find_by_identity_key(identity_key, user_id)
-                if existing_identity:
-                    merged_data = merge_identity(existing_identity.structured_data, structured_data)
-                    content = json.dumps(merged_data, sort_keys=True)
-                    structured_data = merged_data
-                    duplicate_of = existing_identity.id
-                    duplicate = True
-                    if self.store:
-                        self.store.increment_metric("identity_merges")
+        candidates = []
+        existing = list(existing_items) if existing_items is not None else self._load_existing(user_id)
 
-        # 9. Deduplication
-        if not duplicate_of and memory_type != "ignore":
+        for mtype, group in mapped_entities.items():
+            content_str = ""
+            structured_data = {}
+            identity_key = None
+            ent_list = [ent["text"] for ent in group]
+            score = max((ent["score"] for ent in group), default=0.75)
+            
+            if mtype == "identity":
+                name_ent = next((ent for ent in group if ent["label"] == "user_name"), None)
+                occ_ent = next((ent for ent in group if ent["label"] == "user_occupation"), None)
+                sch_ent = next((ent for ent in group if ent["label"] == "user_school"), None)
+                
+                if name_ent:
+                    name_val = name_ent["text"]
+                    content_str = f"My name is {name_val}"
+                    identity_key = "person.name"
+                    structured_data = {"full": name_val, "first": name_val.split()[0] if name_val else "", "last": ""}
+                elif occ_ent:
+                    occ_val = occ_ent["text"]
+                    content_str = f"I work as a {occ_val}"
+                    identity_key = "person.role"
+                    structured_data = {"role": occ_val, "full": occ_val}
+                elif sch_ent:
+                    sch_val = sch_ent["text"]
+                    content_str = f"I study at {sch_val}"
+                    identity_key = "person.school"
+                    structured_data = {"school": sch_val, "full": sch_val}
+                else:
+                    content_str = text
+            elif mtype == "preference":
+                topic_ent = next((ent for ent in group if ent["label"] == "preference_topic"), None)
+                val_ent = next((ent for ent in group if ent["label"] == "preference_value"), None)
+                if topic_ent and val_ent:
+                    content_str = f"I prefer {topic_ent['text']} with {val_ent['text']}"
+                elif topic_ent:
+                    content_str = f"I prefer {topic_ent['text']}"
+                else:
+                    content_str = group[0]["text"]
+            elif mtype == "goal":
+                task_ent = next((ent for ent in group if ent["label"] == "goal_task"), None)
+                deadline_ent = next((ent for ent in group if ent["label"] == "goal_deadline"), None)
+                if task_ent and deadline_ent:
+                    content_str = f"Finish {task_ent['text']} by {deadline_ent['text']}"
+                elif task_ent:
+                    content_str = f"I need to {task_ent['text']}"
+                else:
+                    content_str = group[0]["text"]
+            elif mtype == "procedural":
+                content_str = f"Always use workflow: {group[0]['text']}"
+            else:
+                content_str = text
+                
+            if not content_str:
+                content_str = text
+                
+            # Score importance & confidence
+            importance = self.importance_engine.score(content_str, mtype, entity_count=len(group))
+            confidence = max(0.75, score)
+            
+            # Check duplicate
+            embedding = self.embedding_service.embed(content_str)
+            duplicate_of = None
+            duplicate = False
+            
             dedup_result = self.dedup_engine.find_duplicate(
-                content, existing, embedding=embedding, memory_type=memory_type
+                content_str, existing, embedding=embedding, memory_type=mtype
             )
-            if dedup_result.duplicate_of:
+            if dedup_result and dedup_result.duplicate_of:
                 duplicate_of = dedup_result.duplicate_of
                 duplicate = True
-
-        importance = self.importance_engine.score(
-            text,
-            memory_type,
-            entity_count=len(entity_result.entities),
-            repeated_mentions=1 if duplicate else 0,
-        )
-
-        should_store = self._should_store(memory_type, importance, confidence, rule_result.confidence)
-
-        # Qwen escalation as a last resort
-        if confidence < self.CONFIDENCE_THRESHOLD and self._should_escalate(memory_type, text, rule_result.confidence):
-            qwen_called = True
-            try:
-                fallback = self.qwen_fallback.classify(text)
-                memory_type = fallback["memory_type"]
-                importance = max(importance, float(fallback["importance"]))
-                should_store = bool(fallback["should_store"]) and memory_type != "ignore"
-                confidence = max(confidence, 0.76 if should_store else 0.72)
-            except Exception:
-                pass
-
-        candidate = MemoryCandidate(
-            content=content if should_store else normalized,
-            memory_type=memory_type,
-            importance=importance,
-            confidence=confidence,
-            entities=entity_result.entities,
-            keywords=classification.keywords,
-            should_store=should_store,
-            source="qwen" if qwen_called else "local",
-            embedding=embedding,
-            duplicate_of=duplicate_of,
-            identity_key=identity_key,
-            structured_data=structured_data,
-        )
-
-        # Tracing debug
-        if MEMORY_FLAGS.get("debug_pipeline", False):
-            from .memory_debug import trace_memory_pipeline
-            trace_memory_pipeline(
-                text,
-                normalized=normalized,
-                ignored=False,
-                memory_type=memory_type,
+                
+            cand = MemoryCandidate(
+                content=content_str,
+                memory_type=mtype,
+                importance=importance,
                 confidence=confidence,
-                quality=quality,
+                entities=ent_list,
+                keywords=[ent["label"] for ent in group],
+                should_store=True,
+                source="gliner",
+                embedding=embedding,
+                duplicate_of=duplicate_of,
+                identity_key=identity_key,
+                structured_data=structured_data,
+            )
+            candidates.append(cand)
+            
+            latency_ms = (time.monotonic() - started) * 1000
+            self.metrics.record(
+                memory_type=mtype,
+                latency_ms=latency_ms,
+                rule_hit=False,
+                qwen_called=False,
                 duplicate=duplicate,
-                action="STORE" if should_store else "SKIP_STORE"
             )
 
-        latency_ms = (time.monotonic() - started) * 1000
-        self.metrics.record(
-            memory_type=candidate.memory_type,
-            latency_ms=latency_ms,
-            rule_hit=rule_result.confidence > 0,
-            qwen_called=qwen_called,
-            duplicate=duplicate,
-        )
-        return candidate
+        return candidates
 
     def stats(self) -> dict[str, object]:
         snapshot = self.metrics.snapshot()
