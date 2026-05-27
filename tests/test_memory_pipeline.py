@@ -146,3 +146,89 @@ async def test_crash_recovery_keeps_dedup_state(tmp_path):
 
     assert first.id == second.id
     assert len(recovered.list_recent_memory(user_id="u1")) == 1
+
+
+def test_quality_gate_override_bypass():
+    pipeline = MemoryPipeline()
+    # "my name is Hardik" has rule_result.confidence = 0.95 >= 0.90
+    res = pipeline.process("my name is Hardik")
+    assert res.memory_type == "identity"
+    assert res.should_store is True
+
+
+def test_expanded_identity_regex():
+    pipeline = MemoryPipeline()
+    patterns = [
+        "people know me as Hardik",
+        "i go by Hardik",
+        "they call me Hardik"
+    ]
+    for pat in patterns:
+        res = pipeline.process(pat)
+        assert res.memory_type == "identity", f"Failed for pattern: {pat}"
+
+
+def test_keyword_map_externalized_loading():
+    from plugins.memory.memory_classifier import MemoryClassifier
+    classifier = MemoryClassifier()
+    assert "mentor" in classifier._keyword_map["identity"]
+    assert "concise" in classifier._keyword_map["preference"]
+    assert "deadline" in classifier._keyword_map["goal"]
+
+
+def test_qwen_fallback_markdown_cleaning():
+    from plugins.memory.qwen_fallback import QwenFallback
+    fallback = QwenFallback()
+
+    # Mock _generate to return markdown-wrapped JSON
+    fallback._generate = lambda prompt: '```json\n{"memory_type": "preference", "importance": 0.6, "entities": ["AI"], "should_store": true}\n```'
+
+    res = fallback.classify("I like AI")
+    assert res["memory_type"] == "preference"
+    assert res["importance"] == 0.6
+    assert res["entities"] == ["AI"]
+    assert res["should_store"] is True
+
+
+@pytest.mark.asyncio
+async def test_exact_cache_short_circuit_in_groq_manual_test():
+    import sys
+    from pathlib import Path
+    ROOT = Path(__file__).resolve().parents[1]
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+        
+    from examples.groq_manual_test import chat_turn, GroqClient
+    from plugins.memory.models import HotPathResult
+    from unittest.mock import AsyncMock, MagicMock
+    
+    # Mock MemoryManager
+    mock_manager = MagicMock()
+    mock_manager.write_memory = AsyncMock()
+    # HotPathResult returning exact_cache
+    mock_hot = HotPathResult(
+        context_text="Cached Response Here",
+        latency_ms=1.5,
+        cache_hit=True,
+        sources_used=["exact_cache"]
+    )
+    mock_manager.process_user_message = AsyncMock(return_value=mock_hot)
+    
+    # Mock GroqClient (should not be called)
+    mock_groq = MagicMock(spec=GroqClient)
+    mock_groq.is_configured.return_value = True
+    mock_groq.chat = AsyncMock(side_effect=RuntimeError("Groq should not be called!"))
+    
+    reply, timings = await chat_turn(
+        manager=mock_manager,
+        groq=mock_groq,
+        text="some query",
+        session_id="s1",
+        user_id="u1",
+        use_llm=True
+    )
+    
+    assert reply == "Cached Response Here"
+    assert timings.groq_ms == 0.0
+    mock_groq.chat.assert_not_called()
+

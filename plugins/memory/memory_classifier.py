@@ -37,7 +37,7 @@ class RuleEngine:
             (
                 "identity",
                 "name_alt",
-                re.compile(r"\b(?:i'm|i am|people call me)\s+([A-Z][A-Za-z.'-]*(?:\s+[A-Z][A-Za-z.'-]*){0,4})\b", re.I),
+                re.compile(r"\b(?:i'm|i am|people call me|people know me as|i go by|they call me)\s+([A-Z][A-Za-z.'-]*(?:\s+[A-Z][A-Za-z.'-]*){0,4})\b", re.I),
                 ["name"],
             ),
             (
@@ -127,13 +127,35 @@ class MemoryClassifier:
 
     def __init__(self) -> None:
         self.rules = RuleEngine()
-        self._keyword_map = {
-            "identity": {"name", "class", "grade", "school", "college", "work", "live", "from", "mentor"},
-            "preference": {"prefer", "favorite", "like", "love", "hate", "dislike", "style", "short", "concise"},
-            "goal": {"need", "have", "goal", "plan", "todo", "deadline", "due", "submit", "finish"},
-            "procedural": {"always", "never", "workflow", "steps", "process", "procedure", "use"},
-            "temporary": {"today", "now", "currently", "temporary", "session"},
-        }
+        
+        # Load keywords dynamically from external file
+        import json
+        from pathlib import Path
+        
+        keyword_path = Path(__file__).resolve().parents[2] / "config" / "keywords.json"
+        
+        # Check relative to working directory in case it's run from another context
+        if not keyword_path.exists():
+            keyword_path = Path("config/keywords.json")
+            
+        loaded = False
+        if keyword_path.exists():
+            try:
+                with open(keyword_path, "r", encoding="utf-8") as f:
+                    raw_map = json.load(f)
+                    self._keyword_map = {k: set(v) for k, v in raw_map.items()}
+                    loaded = True
+            except Exception:
+                pass
+                
+        if not loaded:
+            self._keyword_map = {
+                "identity": {"name", "class", "grade", "school", "college", "work", "live", "from", "mentor"},
+                "preference": {"prefer", "favorite", "like", "love", "hate", "dislike", "style", "short", "concise"},
+                "goal": {"need", "have", "goal", "plan", "todo", "deadline", "due", "submit", "finish"},
+                "procedural": {"always", "never", "workflow", "steps", "process", "procedure", "use"},
+                "temporary": {"today", "now", "currently", "temporary", "session"},
+            }
 
     def classify(self, text: str, rule_result: RuleResult | None = None) -> ClassificationResult:
         rule_result = rule_result or self.rules.classify(text)

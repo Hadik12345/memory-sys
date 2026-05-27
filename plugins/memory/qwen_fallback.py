@@ -7,26 +7,53 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-PROMPT_TEMPLATE = """You are a memory classifier.
+PROMPT_TEMPLATE = """You are a highly precise local memory classifier. Your task is to classify user messages into memory candidates and return ONLY a valid raw JSON object.
+Do NOT enclose your output in markdown code blocks (such as ```json ... ```), do NOT write any preambles or explanations, and do NOT include any backticks. Output only the raw JSON.
 
-Return ONLY valid JSON.
+Memory Type Categories:
+- "identity": Core details about the user's permanent self (e.g., name, age, location, occupation, school, family, career).
+- "preference": The user's likes, dislikes, favorite items, and stylistic or behavioral preferences.
+- "episodic": Specific past events, experiences, actions, or milestones tied to a particular time or occurrence.
+- "procedural": Explicit workflows, processes, steps, or procedures for accomplishing tasks.
+- "goal": User's goals, plans, tasks, deadlines, or upcoming checklist items.
+- "temporary": Highly ephemeral session details or immediate context of the current conversation turn.
+- "ignore": Trivial chitchat, greetings, low-value comments, or invalid fragments.
 
-Classify:
-1 memory type
-2 importance
-3 entities
-4 should_store
+Few-Shot Examples:
 
-Message:
-"{message}"
-
-Output:
+Example 1:
+Input Message: "My name is John and I live in Seattle where I work as a software engineer."
+Output JSON:
 {{
-"memory_type":"",
-"importance":0.0,
-"entities":[],
-"should_store":true
-}}"""
+  "memory_type": "identity",
+  "importance": 0.8,
+  "entities": ["John", "Seattle"],
+  "should_store": true
+}}
+
+Example 2:
+Input Message: "I always prefer short, concise bullet-point answers and absolutely hate long-winded explanations."
+Output JSON:
+{{
+  "memory_type": "preference",
+  "importance": 0.75,
+  "entities": [],
+  "should_store": true
+}}
+
+Example 3:
+Input Message: "Yesterday I completed the first draft of my project Atlas after working on it for three hours."
+Output JSON:
+{{
+  "memory_type": "episodic",
+  "importance": 0.6,
+  "entities": ["project Atlas"],
+  "should_store": true
+}}
+
+Current Task:
+Input Message: "{message}"
+Output JSON:"""
 
 
 class QwenFallback:
@@ -48,7 +75,17 @@ class QwenFallback:
         for attempt in range(2):
             try:
                 raw = self._generate(prompt)
-                parsed = json.loads(raw)
+                # Clean up potential markdown wrappers
+                cleaned = raw.strip()
+                if cleaned.startswith("```json"):
+                    cleaned = cleaned[7:]
+                elif cleaned.startswith("```"):
+                    cleaned = cleaned[3:]
+                if cleaned.endswith("```"):
+                    cleaned = cleaned[:-3]
+                cleaned = cleaned.strip()
+                
+                parsed = json.loads(cleaned)
                 return self._validate(parsed)
             except Exception as exc:
                 logger.warning("qwen fallback attempt %s failed: %s", attempt + 1, exc)

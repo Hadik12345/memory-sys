@@ -392,37 +392,41 @@ async def chat_turn(
     timings.hot_path_ms = now_ms() - t_hot
     timings.hot_path_result = hot
 
-    # ── Groq generation ─────────────────────────────────────────────────────
-    t_groq = now_ms()
-    if not use_llm:
-        reply = (
-            "[offline] Memory context retrieved. Hot path complete.\n"
-            f"Context excerpt: {hot.context_text[:200] if hot.context_text else '(empty)'}"
-        )
-    elif not groq.is_configured():
-        reply = (
-            "[no-key] GROQ_API_KEY not set. Running in memory-only mode.\n"
-            "Set GROQ_API_KEY in .env to enable Groq responses.\n"
-            f"Memory context would have been: {hot.context_text[:200] if hot.context_text else '(empty)'}"
-        )
+    if hot.sources_used and "exact_cache" in hot.sources_used:
+        reply = hot.context_text
+        timings.groq_ms = 0.0
     else:
-        messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": (
-                    f"Memory context:\n{hot.context_text or '(no relevant memories found)'}"
-                    f"\n\nUser: {text}"
-                ),
-            },
-        ]
-        try:
-            reply = await groq.chat(messages)
-            # Cache the reply for future exact-cache hits on the same message
-            manager.cache_llm_response(text, reply)
-        except Exception as exc:
-            reply = f"[groq-error] {exc}"
-    timings.groq_ms = now_ms() - t_groq
+        # ── Groq generation ─────────────────────────────────────────────────────
+        t_groq = now_ms()
+        if not use_llm:
+            reply = (
+                "[offline] Memory context retrieved. Hot path complete.\n"
+                f"Context excerpt: {hot.context_text[:200] if hot.context_text else '(empty)'}"
+            )
+        elif not groq.is_configured():
+            reply = (
+                "[no-key] GROQ_API_KEY not set. Running in memory-only mode.\n"
+                "Set GROQ_API_KEY in .env to enable Groq responses.\n"
+                f"Memory context would have been: {hot.context_text[:200] if hot.context_text else '(empty)'}"
+            )
+        else:
+            messages = [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": (
+                        f"Memory context:\n{hot.context_text or '(no relevant memories found)'}"
+                        f"\n\nUser: {text}"
+                    ),
+                },
+            ]
+            try:
+                reply = await groq.chat(messages)
+                # Cache the reply for future exact-cache hits on the same message
+                manager.cache_llm_response(text, reply)
+            except Exception as exc:
+                reply = f"[groq-error] {exc}"
+        timings.groq_ms = now_ms() - t_groq
 
     # ── Async memory write (non-blocking — enqueued) ─────────────────────────
     t_write = now_ms()

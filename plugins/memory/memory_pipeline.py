@@ -187,7 +187,7 @@ class MemoryPipeline:
 
         # 6. Quality Gate
         quality = 0.50
-        if MEMORY_FLAGS.get("quality_gate", True):
+        if MEMORY_FLAGS.get("quality_gate", True) and rule_result.confidence < 0.90:
             quality = self.quality_engine.evaluate(
                 confidence=confidence,
                 importance=classification.confidence * 0.4 + 0.3,

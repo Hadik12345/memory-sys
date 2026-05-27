@@ -1,0 +1,40 @@
+{
+  "identity": [
+    "name", "class", "grade", "school", "college", "university", 
+    "work", "live", "from", "mentor", "born", "raised", "study", 
+    "studying", "major", "degree", "profession", "job", "career", 
+    "role", "manager", "boss", "wife", "husband", "partner", 
+    "spouse", "son", "daughter", "mother", "father", "friend", 
+    "colleague", "age", "gender", "pronouns", "hometown", "nationality", 
+    "citizen", "student", "alumni", "employee", "founder", "brother", "sister"
+  ],
+  "preference": [
+    "prefer", "favorite", "like", "love", "hate", "dislike", 
+    "style", "short", "concise", "enjoy", "adore", "despise", 
+    "appreciate", "rather", "taste", "format", "verbose", 
+    "detailed", "summary", "bullets", "tone", "formal", 
+    "casual", "avoid", "passionate", "interested", "hobbies", 
+    "fan", "formatting", "strict", "lenient", "uncomfortable"
+  ],
+  "goal": [
+    "need", "have", "goal", "plan", "todo", "deadline", "due", 
+    "submit", "finish", "want", "trying", "aiming", "objective", 
+    "target", "milestone", "project", "assignment", "complete", 
+    "achieve", "deliverable", "schedule", "upcoming", "prepare", 
+    "working", "building", "creating", "learning", "task", "exam", 
+    "test", "interview", "application", "apply"
+  ],
+  "procedural": [
+    "always", "never", "workflow", "steps", "process", "procedure", 
+    "use", "rule", "instruction", "guideline", "policy", "method", 
+    "system", "habit", "routine", "pipeline", "framework", 
+    "sequence", "default", "setup", "ensure", "tool", "stack", 
+    "architecture", "structure", "format", "template"
+  ],
+  "temporary": [
+    "today", "now", "currently", "temporary", "session", "testing", 
+    "hungry", "tired", "sleepy", "busy", "sick", "feeling", 
+    "mood", "tomorrow", "yesterday", "recently", "lately", 
+    "meanwhile", "moment", "week", "month"
+  ]
+}
